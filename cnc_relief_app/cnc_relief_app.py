@@ -5,6 +5,8 @@ Run:
     pip install -r requirements.txt
     python cnc_relief_app.py
 """
+import base64
+import html
 import json
 import os
 import struct
@@ -193,6 +195,21 @@ def write_glb(height, path, width_mm, relief_mm):
         f.write(struct.pack("<II", len(data), 0x004E4942) + data)
 
 
+def viewer(glb_path):
+    """3D view that spins by itself; drag to turn it, scroll to zoom."""
+    data = base64.b64encode(Path(glb_path).read_bytes()).decode()
+    page = (
+        '<script type="module" src="https://cdn.jsdelivr.net/npm/'
+        '@google/model-viewer@4.0.0/dist/model-viewer.min.js"></script>'
+        '<body style="margin:0;background:#1f1f24">'
+        '<model-viewer src="data:model/gltf-binary;base64,' + data + '" '
+        'camera-controls auto-rotate auto-rotate-delay="0" '
+        'rotation-per-second="25deg" interaction-prompt="none" '
+        'style="width:100%;height:100vh"></model-viewer></body>')
+    return (f'<iframe srcdoc="{html.escape(page)}" '
+            'style="width:100%;height:650px;border:0"></iframe>')
+
+
 def convert(img, preset, custom_mm, width_mm, base_mm, keep_bg,
             invert, max_px):
     if img is None:
@@ -210,7 +227,7 @@ def convert(img, preset, custom_mm, width_mm, base_mm, keep_bg,
     h, w = height.shape
     size = (f"{width_mm:.0f} x {width_mm * (h - 1) / (w - 1):.0f} x "
             f"{base_mm + relief_mm:.1f} mm")
-    return shade(height, width_mm, relief_mm), glb, stl, png, size
+    return shade(height, width_mm, relief_mm), viewer(glb), stl, png, size
 
 
 with gr.Blocks(title="Relief Studio",
@@ -229,9 +246,7 @@ with gr.Blocks(title="Relief Studio",
             res = gr.Slider(200, 600, 450, step=50, label="Mesh resolution")
             button = gr.Button("Generate", variant="primary")
         with gr.Column(scale=2):
-            model = gr.Model3D(label="3D view (drag to rotate, scroll to zoom)",
-                               height=650, camera_position=(90, 90, None),
-                               clear_color=(0.12, 0.12, 0.14, 1.0))
+            model = gr.HTML(label="3D view")
             preview = gr.Image(label="Front view", height=500)
             with gr.Row():
                 stl_file = gr.File(label="STL for ArtCAM")
