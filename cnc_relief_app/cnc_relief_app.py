@@ -5,7 +5,9 @@ Run:
     pip install -r requirements.txt
     python cnc_relief_app.py
 """
+import json
 import os
+import struct
 import tempfile
 import urllib.request
 from pathlib import Path
@@ -56,9 +58,7 @@ def subject_mask(img):
     return np.asarray(m) > 127
 
 
-# fine detail, smoothing
-STYLES = {"General": (0.15, 0.6), "Wood": (0.20, 0.5),
-          "Stone": (0.10, 1.0), "Jewelry": (0.30, 0.3)}
+DETAIL, SMOOTH = 0.20, 0.5  # tuned for wood
 THICKNESS = {"Shallow (6 mm)": 6, "Deep (12 mm)": 12}
 
 
@@ -138,32 +138,87 @@ def write_stl(height, path, width_mm, relief_mm, base_mm):
         f.write(data.tobytes())
 
 
-def convert(img, style, preset, custom_mm, width_mm, base_mm, keep_bg,
+def write_glb(height, path, width_mm, relief_mm):
+    """Upright, wood-coloured model for the on-screen 3D view."""
+    step = max(1, max(height.shape) // 350)
+    hm = height[::step, ::step]
+    h, w = hm.shape
+    s = 2.0 / max(h - 1, w - 1)  # longest side = 2 units
+    cols, rows = np.meshgrid(np.arange(w), np.arange(h))
+    z = hm * relief_mm * s * step * (height.shape[1] - 1) / width_mm
+    pos = np.stack([(cols - (w - 1) / 2) * s, ((h - 1) / 2 - rows) * s, z],
+                   axis=-1).reshape(-1, 3).astype("<f4")
+
+    # bake light into the colours; deeper areas are darker
+    lit = shade(hm, width_mm * (w - 1) * step / (height.shape[1] - 1),
+                relief_mm) / 255.0
+    lit *= (0.6 + 0.4 * hm)[..., None]
+    col = (lit ** 2.2).reshape(-1, 3).astype("<f4")
+
+    idx = np.arange(h * w).reshape(h, w)
+    a, b = idx[:-1, :-1].ravel(), idx[:-1, 1:].ravel()
+    c, d = idx[1:, :-1].ravel(), idx[1:, 1:].ravel()
+    tri = np.vstack([np.stack([a, c, b], 1),
+                     np.stack([b, c, d], 1)]).astype("<u4")
+
+    blobs = [pos.tobytes(), col.tobytes(), tri.tobytes()]
+    offsets = np.cumsum([0] + [len(x) for x in blobs]).tolist()
+    gltf = {
+        "asset": {"version": "2.0"}, "scene": 0,
+        "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+        "extensionsUsed": ["KHR_materials_unlit"],
+        "materials": [{"doubleSided": True,
+                       "extensions": {"KHR_materials_unlit": {}}}],
+        "meshes": [{"primitives": [{
+            "attributes": {"POSITION": 0, "COLOR_0": 1},
+            "indices": 2, "material": 0}]}],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": len(pos),
+             "type": "VEC3", "min": pos.min(0).tolist(),
+             "max": pos.max(0).tolist()},
+            {"bufferView": 1, "componentType": 5126, "count": len(col),
+             "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5125, "count": tri.size,
+             "type": "SCALAR"}],
+        "bufferViews": [{"buffer": 0, "byteOffset": o, "byteLength": len(x)}
+                        for o, x in zip(offsets, blobs)],
+        "buffers": [{"byteLength": offsets[-1]}],
+    }
+    js = json.dumps(gltf).encode()
+    js += b" " * (-len(js) % 4)
+    data = b"".join(blobs)
+    with open(path, "wb") as f:
+        f.write(struct.pack("<III", 0x46546C67, 2, 28 + len(js) + len(data)))
+        f.write(struct.pack("<II", len(js), 0x4E4F534A) + js)
+        f.write(struct.pack("<II", len(data), 0x004E4942) + data)
+
+
+def convert(img, preset, custom_mm, width_mm, base_mm, keep_bg,
             invert, max_px):
     if img is None:
         raise gr.Error("Please upload an image first.")
     relief_mm = THICKNESS.get(preset, custom_mm)
-    detail, smooth = STYLES[style]
-    height = make_heightmap(img, detail, smooth, keep_bg, invert, int(max_px))
+    height = make_heightmap(img, DETAIL, SMOOTH, keep_bg, invert, int(max_px))
 
     out = Path(tempfile.mkdtemp())
     stl, png = str(out / "relief.stl"), str(out / "heightmap.png")
     write_stl(height, stl, width_mm, relief_mm, base_mm)
+    glb = str(out / "view.glb")
+    write_glb(height, glb, width_mm, relief_mm)
     Image.fromarray((height * 65535).astype(np.uint16)).save(png)
 
     h, w = height.shape
     size = (f"{width_mm:.0f} x {width_mm * (h - 1) / (w - 1):.0f} x "
             f"{base_mm + relief_mm:.1f} mm")
-    return shade(height, width_mm, relief_mm), stl, stl, png, size
+    return shade(height, width_mm, relief_mm), glb, stl, png, size
 
 
 with gr.Blocks(title="Relief Studio",
                theme=gr.themes.Soft(primary_hue="amber")) as demo:
-    gr.Markdown("# Relief Studio\nPhoto to CNC carving model")
+    gr.Markdown("# Relief Studio\nPhoto to CNC wood carving")
     with gr.Row():
         with gr.Column(scale=1, min_width=300):
             image = gr.Image(type="pil", label="Upload image")
-            style = gr.Radio(list(STYLES), value="Wood", label="Application")
             preset = gr.Radio([*THICKNESS, "Custom"], value="Deep (12 mm)",
                               label="Carving depth")
             custom = gr.Slider(1, 40, 8, step=0.5, label="Custom depth (mm)")
@@ -174,14 +229,16 @@ with gr.Blocks(title="Relief Studio",
             res = gr.Slider(200, 600, 450, step=50, label="Mesh resolution")
             button = gr.Button("Generate", variant="primary")
         with gr.Column(scale=2):
-            preview = gr.Image(label="Carving preview", height=600)
-            model = gr.Model3D(label="3D view")
+            model = gr.Model3D(label="3D view (drag to rotate, scroll to zoom)",
+                               height=650, camera_position=(90, 90, None),
+                               clear_color=(0.12, 0.12, 0.14, 1.0))
+            preview = gr.Image(label="Front view", height=500)
             with gr.Row():
                 stl_file = gr.File(label="STL for ArtCAM")
                 png_file = gr.File(label="16-bit heightmap")
             size = gr.Textbox(label="Finished size (W x H x thickness)")
     button.click(convert,
-                 [image, style, preset, custom, width, base, keep_bg,
+                 [image, preset, custom, width, base, keep_bg,
                   invert, res],
                  [preview, model, stl_file, png_file, size])
 
