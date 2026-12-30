@@ -27,7 +27,8 @@ from scipy import ndimage
 DEPTH_SIZE = int(os.getenv("DEPTH_SIZE", "392"))  # multiple of 14; max detail: 518
 options = ort.SessionOptions()
 options.enable_cpu_mem_arena = False
-options.intra_op_num_threads = 1
+# one core on Render's small server, all cores on your own PC (0 = all)
+options.intra_op_num_threads = 1 if os.getenv("RENDER") else 0
 session = ort.InferenceSession(
     hf_hub_download("onnx-community/depth-anything-v2-small", "onnx/model.onnx"),
     options, providers=["CPUExecutionProvider"])
@@ -45,11 +46,12 @@ def run_depth(img):
         img.size, Image.BICUBIC))
 
 
-def predict_depth(img):
+def predict_depth(img, progress):
     """Whole-image depth, sharpened with detail from overlapping tiles."""
+    progress(0.05, desc="Reading the whole image")
     whole = run_depth(img)
     w, h = img.size
-    tile = max(int(min(w, h) / TILES), min(w, h, 256))
+    tile = max(int(min(w, h) / TILES), min(w, h, 384))
 
     def starts(n):
         if n <= tile:
@@ -58,21 +60,24 @@ def predict_depth(img):
         return np.linspace(0, n - tile, count).astype(int)
 
     total, weight = np.zeros_like(whole), np.zeros_like(whole)
-    for top in starts(h):
-        for left in starts(w):
-            box = (left, top, min(left + tile, w), min(top + tile, h))
-            part = run_depth(img.crop(box))
-            region = (slice(box[1], box[3]), slice(box[0], box[2]))
-            ref = whole[region]
-            # match this tile's scale to the whole-image depth
-            scale = ((part - part.mean()) * (ref - ref.mean())).mean()
-            scale = max(scale / (part.var() + 1e-8), 0)
-            part = (part - part.mean()) * scale + ref.mean()
-            th, tw = part.shape
-            blend = np.outer(np.hanning(th + 2)[1:-1],
-                             np.hanning(tw + 2)[1:-1]) + 1e-3
-            total[region] += part * blend
-            weight[region] += blend
+    boxes = [(top, left) for top in starts(h) for left in starts(w)]
+    for i, (top, left) in enumerate(boxes):
+        progress(0.1 + 0.75 * i / len(boxes),
+                 desc=f"Adding detail: part {i + 1} of {len(boxes)}")
+        print(f"Part {i + 1} of {len(boxes)}", flush=True)
+        box = (left, top, min(left + tile, w), min(top + tile, h))
+        part = run_depth(img.crop(box))
+        region = (slice(box[1], box[3]), slice(box[0], box[2]))
+        ref = whole[region]
+        # match this tile's scale to the whole-image depth
+        scale = ((part - part.mean()) * (ref - ref.mean())).mean()
+        scale = max(scale / (part.var() + 1e-8), 0)
+        part = (part - part.mean()) * scale + ref.mean()
+        th, tw = part.shape
+        blend = np.outer(np.hanning(th + 2)[1:-1],
+                         np.hanning(tw + 2)[1:-1]) + 1e-3
+        total[region] += part * blend
+        weight[region] += blend
     fine = total / weight
     # overall shape from the whole image, small shapes from the tiles
     sigma = tile / 8
@@ -138,7 +143,8 @@ BG_MODES = ["Keep background", "Remove: carved design / artwork",
             "Remove: photo of one object"]
 
 
-def make_heightmap(img, detail, smooth, background, strength, invert, max_px):
+def make_heightmap(img, detail, smooth, background, strength, invert, max_px,
+                   progress):
     img = img.convert("RGB")
     img.thumbnail((max(max_px, 1400),) * 2)  # read depth at higher size
     mask = np.ones((img.height, img.width), bool)
@@ -149,7 +155,8 @@ def make_heightmap(img, detail, smooth, background, strength, invert, max_px):
         if mask.mean() < 0.02:
             raise gr.Error("No clear subject found. Lower the strength or keep the background.")
 
-    depth = predict_depth(img)
+    depth = predict_depth(img, progress)
+    progress(0.87, desc="Shaping the carving")
     out = img.copy()
     out.thumbnail((max_px, max_px))
     depth = np.array(Image.fromarray(depth.astype(np.float32)).resize(
@@ -299,11 +306,13 @@ def viewer(glb_path):
 
 
 def convert(img, preset, custom_mm, width_mm, base_mm, background, strength,
-            invert, max_px):
+            invert, max_px, progress=gr.Progress()):
     if img is None:
         raise gr.Error("Please upload an image first.")
     relief_mm = THICKNESS.get(preset, custom_mm)
-    height = make_heightmap(img, DETAIL, SMOOTH, background, strength, invert, int(max_px))
+    height = make_heightmap(img, DETAIL, SMOOTH, background, strength, invert,
+                            int(max_px), progress)
+    progress(0.92, desc="Writing STL and 3D view")
 
     out = Path(tempfile.mkdtemp())
     stl, png = str(out / "relief.stl"), str(out / "heightmap.png")
