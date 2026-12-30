@@ -19,7 +19,9 @@ import numpy as np
 import onnxruntime as ort
 from huggingface_hub import hf_hub_download
 from PIL import Image
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import (gaussian_filter, median_filter, minimum_filter,
+                           uniform_filter)
+from scipy import ndimage
 
 # ONNX Runtime instead of PyTorch, to keep memory low on small servers
 DEPTH_SIZE = int(os.getenv("DEPTH_SIZE", "392"))  # multiple of 14; max detail: 518
@@ -31,12 +33,50 @@ session = ort.InferenceSession(
     options, providers=["CPUExecutionProvider"])
 
 
-def predict_depth(img):
-    x = img.resize((DEPTH_SIZE, DEPTH_SIZE), Image.BICUBIC)
-    x = np.asarray(x, dtype=np.float32) / 255.0
+def run_depth(img):
+    """Depth for one image piece, keeping its shape."""
+    k = DEPTH_SIZE / min(img.size)
+    size = [min(int(round(d * k / 14)) * 14, DEPTH_SIZE * 2) for d in img.size]
+    x = np.asarray(img.resize(size, Image.BICUBIC), dtype=np.float32) / 255.0
     x = (x - [0.485, 0.456, 0.406]) / [0.229, 0.224, 0.225]
     x = x.transpose(2, 0, 1)[None].astype(np.float32)
-    return session.run(None, {session.get_inputs()[0].name: x})[0][0]
+    d = session.run(None, {session.get_inputs()[0].name: x})[0][0]
+    return np.array(Image.fromarray(d.astype(np.float32)).resize(
+        img.size, Image.BICUBIC))
+
+
+def predict_depth(img):
+    """Whole-image depth, sharpened with detail from overlapping tiles."""
+    whole = run_depth(img)
+    w, h = img.size
+    tile = max(int(min(w, h) / TILES), min(w, h, 256))
+
+    def starts(n):
+        if n <= tile:
+            return [0]
+        count = int(np.ceil((n - tile) / (tile * 0.6))) + 1
+        return np.linspace(0, n - tile, count).astype(int)
+
+    total, weight = np.zeros_like(whole), np.zeros_like(whole)
+    for top in starts(h):
+        for left in starts(w):
+            box = (left, top, min(left + tile, w), min(top + tile, h))
+            part = run_depth(img.crop(box))
+            region = (slice(box[1], box[3]), slice(box[0], box[2]))
+            ref = whole[region]
+            # match this tile's scale to the whole-image depth
+            scale = ((part - part.mean()) * (ref - ref.mean())).mean()
+            scale = max(scale / (part.var() + 1e-8), 0)
+            part = (part - part.mean()) * scale + ref.mean()
+            th, tw = part.shape
+            blend = np.outer(np.hanning(th + 2)[1:-1],
+                             np.hanning(tw + 2)[1:-1]) + 1e-3
+            total[region] += part * blend
+            weight[region] += blend
+    fine = total / weight
+    # overall shape from the whole image, small shapes from the tiles
+    sigma = tile / 8
+    return gaussian_filter(whole, sigma) + fine - gaussian_filter(fine, sigma)
 
 
 # Small background-removal model (about 5 MB)
@@ -60,29 +100,77 @@ def subject_mask(img):
     return np.asarray(m) > 127
 
 
-DETAIL, SMOOTH = 0.20, 0.5  # tuned for wood
+def design_mask(img, strength):
+    """For carved panels and artwork: background = smooth, flat areas."""
+    gray = np.array(img.convert("L"), dtype=np.float32)
+    gray = median_filter(gray, 5)  # ignore wood grain
+    edge = gaussian_filter(np.hypot(ndimage.sobel(gray, 0),
+                                    ndimage.sobel(gray, 1)), 2)
+    mask = edge > strength * np.percentile(edge, 90)
+    mask = ndimage.binary_closing(np.pad(mask, 8), iterations=4)[8:-8, 8:-8]
+    # fill only small holes; large flat areas stay background
+    holes = ndimage.binary_fill_holes(mask) & ~mask
+    labels, _ = ndimage.label(holes)
+    small = np.bincount(labels.ravel()) < 0.004 * mask.size
+    small[0] = False
+    mask |= small[labels]
+    # smooth raised parts (like a neck) are lighter than the flat background
+    labels, n = ndimage.label(~mask)
+    if n:
+        ids = np.arange(1, n + 1)
+        tone = ndimage.median(gray, labels, ids)
+        area = np.bincount(labels.ravel(), minlength=n + 1)[1:]
+        lighter = ids[tone > tone[area.argmax()] + 22]
+        mask |= np.isin(labels, lighter)
+    # drop isolated specks
+    labels, _ = ndimage.label(mask)
+    keep = np.bincount(labels.ravel()) > 0.001 * mask.size
+    keep[0] = False
+    return keep[labels]
+
+
+DETAIL, SMOOTH = 0.08, 0.4  # low detail so wood grain is not carved
+TILES = int(os.getenv("TILES", "2"))  # 1 = faster, 3 = more detail
 THICKNESS = {"Shallow (6 mm)": 6, "Deep (12 mm)": 12}
 
 
-def make_heightmap(img, detail, smooth, keep_bg, invert, max_px):
+BG_MODES = ["Keep background", "Remove: carved design / artwork",
+            "Remove: photo of one object"]
+
+
+def make_heightmap(img, detail, smooth, background, strength, invert, max_px):
     img = img.convert("RGB")
-    img.thumbnail((max_px, max_px))
+    img.thumbnail((max(max_px, 1400),) * 2)  # read depth at higher size
     mask = np.ones((img.height, img.width), bool)
+    keep_bg = background == BG_MODES[0]
     if not keep_bg:
-        mask = subject_mask(img)
+        mask = (subject_mask(img) if background == BG_MODES[2]
+                else design_mask(img, strength))
         if mask.mean() < 0.02:
-            raise gr.Error("No clear subject found. Turn on Keep background.")
+            raise gr.Error("No clear subject found. Lower the strength or keep the background.")
 
     depth = predict_depth(img)
-    depth = Image.fromarray(depth.astype(np.float32), mode="F")
-    depth = np.array(depth.resize(img.size, Image.BICUBIC))
+    out = img.copy()
+    out.thumbnail((max_px, max_px))
+    depth = np.array(Image.fromarray(depth.astype(np.float32)).resize(
+        out.size, Image.BICUBIC))
+    mask = np.array(Image.fromarray(mask).resize(out.size, Image.NEAREST))
     low, high = depth[mask].min(), depth[mask].max()
     depth = np.clip((depth - low) / (high - low + 1e-8), 0, 1)
+
+    # flatten the background: take away most of the slowly changing floor
+    k = max(out.size) // 12 | 1
+    floor = uniform_filter(minimum_filter(depth, k), k)
+    depth = depth - 0.7 * floor
+    depth = np.clip(depth / (np.percentile(depth[mask], 99.5) + 1e-8), 0, 1)
     if not keep_bg:
         depth = 0.15 + 0.85 * depth  # lift the subject off the flat background
 
-    gray = np.array(img.convert("L"), dtype=np.float32) / 255.0
+    # median filter removes thin grain lines but keeps carved edges
+    gray = np.array(out.convert("L"), dtype=np.float32) / 255.0
+    gray = median_filter(gray, 5)
     depth += detail * (gray - gaussian_filter(gray, 4))
+    depth += 0.6 * (depth - gaussian_filter(depth, 3))  # crisper edges
     depth = np.clip(gaussian_filter(depth, smooth), 0, 1)
     if invert:
         depth = 1.0 - depth
@@ -142,7 +230,7 @@ def write_stl(height, path, width_mm, relief_mm, base_mm):
 
 def write_glb(height, path, width_mm, relief_mm):
     """Upright, wood-coloured model for the on-screen 3D view."""
-    step = max(1, max(height.shape) // 350)
+    step = -(-max(height.shape) // 450)  # keeps the preview file small
     hm = height[::step, ::step]
     h, w = hm.shape
     s = 2.0 / max(h - 1, w - 1)  # longest side = 2 units
@@ -210,12 +298,12 @@ def viewer(glb_path):
             'style="width:100%;height:650px;border:0"></iframe>')
 
 
-def convert(img, preset, custom_mm, width_mm, base_mm, keep_bg,
+def convert(img, preset, custom_mm, width_mm, base_mm, background, strength,
             invert, max_px):
     if img is None:
         raise gr.Error("Please upload an image first.")
     relief_mm = THICKNESS.get(preset, custom_mm)
-    height = make_heightmap(img, DETAIL, SMOOTH, keep_bg, invert, int(max_px))
+    height = make_heightmap(img, DETAIL, SMOOTH, background, strength, invert, int(max_px))
 
     out = Path(tempfile.mkdtemp())
     stl, png = str(out / "relief.stl"), str(out / "heightmap.png")
@@ -241,9 +329,13 @@ with gr.Blocks(title="Relief Studio",
             custom = gr.Slider(1, 40, 8, step=0.5, label="Custom depth (mm)")
             width = gr.Slider(50, 1000, 200, step=10, label="Width (mm)")
             base = gr.Slider(1, 30, 5, step=0.5, label="Base thickness (mm)")
-            keep_bg = gr.Checkbox(True, label="Keep background")
+            background = gr.Radio(BG_MODES, value=BG_MODES[0],
+                                  label="Background")
+            strength = gr.Slider(0.05, 0.8, 0.25, step=0.05,
+                                 label="Removal strength (design mode)")
             invert = gr.Checkbox(False, label="Invert (carve inward)")
-            res = gr.Slider(200, 600, 450, step=50, label="Mesh resolution")
+            res = gr.Slider(300, 1400, 700, step=100,
+                            label="Mesh resolution (higher = sharper)")
             button = gr.Button("Generate", variant="primary")
         with gr.Column(scale=2):
             model = gr.HTML(label="3D view")
@@ -253,10 +345,10 @@ with gr.Blocks(title="Relief Studio",
                 png_file = gr.File(label="16-bit heightmap")
             size = gr.Textbox(label="Finished size (W x H x thickness)")
     button.click(convert,
-                 [image, preset, custom, width, base, keep_bg,
+                 [image, preset, custom, width, base, background, strength,
                   invert, res],
                  [preview, model, stl_file, png_file, size])
 
 if __name__ == "__main__":
-    demo.launch(server_name="0.0.0.0",
+    demo.launch(server_name="0.0.0.0", pwa=True,
                 server_port=int(os.getenv("PORT", "7860")))
